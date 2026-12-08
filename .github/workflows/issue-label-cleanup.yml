@@ -6,7 +6,9 @@ on:
 
 jobs:
   strip-labels:
-    runs-on: ubuntu-latest
+    if: github.repository == '1aboveio/payrix-api-tester'
+    runs-on: [self-hosted, linux, x64, docker]
+    timeout-minutes: 5
     permissions:
       issues: write
     steps:

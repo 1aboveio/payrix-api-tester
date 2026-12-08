@@ -14,7 +14,9 @@ on:
 
 jobs:
   e2e:
-    runs-on: ubuntu-latest
+    # The fleet caps browser workers at four. Other worker inputs retain the
+    # hosted execution path and are interpreted by the same Playwright CLI.
+    runs-on: ${{ fromJSON(github.repository == '1aboveio/payrix-api-tester' && contains(fromJSON('["1", "2", "3", "4"]'), inputs.playwright_workers) && '["self-hosted", "linux", "x64", "docker"]' || '"ubuntu-latest"') }}
     timeout-minutes: 30
     env:
       E2E_BASE_URL: ${{ github.event.inputs.service_url }}
@@ -23,9 +25,18 @@ jobs:
       TEST_PLATFORM_API_KEY: ${{ secrets.TEST_PLATFORM_API_KEY }}
       TEST_PLATFORM_LOGIN: ${{ secrets.TEST_PLATFORM_LOGIN }}
       TEST_PLATFORM_MERCHANT: ${{ secrets.TEST_PLATFORM_MERCHANT }}
+      # Playwright 1.58.2, matching the pnpm lockfile.
+      PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d
+      PLAYWRIGHT_CONTAINER: payrix-manual-e2e-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - name: Clean reused workspace before checkout
+        if: runner.environment == 'self-hosted'
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -36,17 +47,39 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'pnpm'
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Install Playwright browsers
+        if: runner.environment == 'github-hosted'
         run: pnpm exec playwright install --with-deps
 
       - name: Run Playwright E2E tests
+        if: runner.environment == 'github-hosted'
+        env:
+          PLAYWRIGHT_WORKERS_INPUT: ${{ inputs.playwright_workers }}
+        run: pnpm exec playwright test --workers="$PLAYWRIGHT_WORKERS_INPUT"
+
+      - name: Run Playwright E2E tests in the pinned image
+        if: runner.environment == 'self-hosted'
+        env:
+          PLAYWRIGHT_WORKERS_INPUT: ${{ inputs.playwright_workers }}
         run: |
-          pnpm exec playwright test --workers=${{ github.event.inputs.playwright_workers }}
+          install -D "$(command -v node)" .ci-playwright-node/node
+          docker run --rm --name "$PLAYWRIGHT_CONTAINER" \
+            --cpus 4 --memory 8g --shm-size 1g \
+            --user "$(id -u):$(id -g)" --security-opt label=disable \
+            --env HOME=/tmp --env CI --env E2E_BASE_URL --env BASE_URL \
+            --env TEST_PLATFORM_API_KEY --env TEST_PLATFORM_LOGIN --env TEST_PLATFORM_MERCHANT \
+            --volume "${GITHUB_WORKSPACE:?}:/work" --workdir /work \
+            --env PLAYWRIGHT_WORKERS_INPUT "$PLAYWRIGHT_IMAGE" timeout --kill-after=15s 25m \
+            bash -ec 'export PATH="/work/.ci-playwright-node:$PATH"; exec ./node_modules/.bin/playwright test --workers="$PLAYWRIGHT_WORKERS_INPUT"'
+
+      - name: Remove the owned browser container
+        if: always() && runner.environment == 'self-hosted'
+        run: podman rm -f --ignore "$PLAYWRIGHT_CONTAINER"
 
       - name: Upload E2E test artifacts on failure
         if: ${{ failure() }}
