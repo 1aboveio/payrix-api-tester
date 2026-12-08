@@ -6,26 +6,92 @@ on:
       - deploy-success
 
 jobs:
-  e2e:
+  validate-deployment:
+    if: github.repository == '1aboveio/payrix-api-tester'
+    # Validate caller-controlled data before scheduling any work on the fleet.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.admit.outputs.sha }}
+      target: ${{ steps.admit.outputs.target }}
+      environment: ${{ steps.admit.outputs.environment }}
+      supplied_sha: ${{ steps.admit.outputs.supplied_sha }}
+    steps:
+      - name: Verify the deployed origin and commit ancestry
+        id: admit
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const payload = context.payload.client_payload ?? {};
+            const origins = {
+              dev: [
+                'https://payrix-api-tester-dev-czwo4jlhdq-uc.a.run.app',
+                'https://payrix-api-tester-dev-903828198190.us-central1.run.app',
+              ],
+              prod: ['https://payrix-api-tester-prod-903828198190.us-central1.run.app'],
+            };
+            const environment = payload.env;
+            const branches = environment === 'dev' ? ['main', 'dev'] : ['main'];
+            const target = typeof environment === 'string' && Object.hasOwn(origins, environment) && origins[environment].find(
+              origin => payload.service_url === origin || payload.service_url === `${origin}/`,
+            );
+            if (!target) throw new Error('Deployment must identify a known Payrix service origin for its environment.');
+
+            let sha = payload.commit;
+            if (!sha) {
+              const branch = payload.branch || 'main';
+              if (!branches.includes(branch)) throw new Error('Deployment branch is outside the trusted branches.');
+              const { data } = await github.rest.git.getRef({ ...context.repo, ref: `heads/${branch}` });
+              sha = data.object.sha;
+            }
+            if (typeof sha !== 'string' || sha.length !== 40 || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Deployment commit must be a full lowercase SHA.');
+            }
+
+            for (const branch of branches) {
+              const { status, data } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `${branch}...${sha}`,
+              }).catch(error => {
+                if (error.status === 404) return { status: 404 };
+                throw error;
+              });
+              if (status === 200 && ['behind', 'identical'].includes(data.status) && data.merge_base_commit.sha === sha) {
+                core.setOutput('sha', sha);
+                core.setOutput('target', target);
+                core.setOutput('environment', environment);
+                core.setOutput('supplied_sha', payload.commit ? sha : '');
+                return;
+              }
+            }
+            throw new Error('Deployment commit is outside the trusted branch history.');
+
+  e2e:
+    needs: validate-deployment
+    runs-on: [self-hosted, linux, x64, docker]
     timeout-minutes: 30
     permissions:
       contents: read
       statuses: write
     env:
-      E2E_BASE_URL: ${{ github.event.client_payload.service_url }}
-      BASE_URL: ${{ github.event.client_payload.service_url }}
+      E2E_BASE_URL: ${{ needs.validate-deployment.outputs.target }}
+      BASE_URL: ${{ needs.validate-deployment.outputs.target }}
       CI: true
-      TEST_PLATFORM_API_KEY: ${{ secrets.TEST_PLATFORM_API_KEY }}
-      TEST_PLATFORM_LOGIN: ${{ secrets.TEST_PLATFORM_LOGIN }}
-      TEST_PLATFORM_MERCHANT: ${{ secrets.TEST_PLATFORM_MERCHANT }}
-      TEST_PLATFORM_ENV: ${{ github.event.client_payload.env }}
+      TEST_PLATFORM_ENV: ${{ needs.validate-deployment.outputs.environment }}
+      PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d
+      PLAYWRIGHT_CONTAINER: payrix-post-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+      DEPLOYED_SHA: ${{ needs.validate-deployment.outputs.supplied_sha }}
     steps:
+      - name: Clean reused workspace before checkout
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
       - name: Checkout deployed commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.client_payload.commit || github.event.client_payload.branch || 'main' }}
+          ref: ${{ needs.validate-deployment.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -36,22 +102,35 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'pnpm'
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium
-
       - name: Run E2E tests
-        run: pnpm exec playwright test --workers=4 --grep-invert "@requires-terminal"
+        env:
+          TEST_PLATFORM_API_KEY: ${{ secrets.TEST_PLATFORM_API_KEY }}
+          TEST_PLATFORM_LOGIN: ${{ secrets.TEST_PLATFORM_LOGIN }}
+          TEST_PLATFORM_MERCHANT: ${{ secrets.TEST_PLATFORM_MERCHANT }}
+        run: |
+          install -D "$(command -v node)" .ci-playwright-node/node
+          docker run --rm --name "$PLAYWRIGHT_CONTAINER" \
+            --cpus 4 --memory 8g --shm-size 1g \
+            --user "$(id -u):$(id -g)" --security-opt label=disable \
+            --env HOME=/tmp --env CI --env E2E_BASE_URL --env BASE_URL --env TEST_PLATFORM_ENV \
+            --env TEST_PLATFORM_API_KEY --env TEST_PLATFORM_LOGIN --env TEST_PLATFORM_MERCHANT \
+            --volume "${GITHUB_WORKSPACE:?}:/work" --workdir /work \
+            "$PLAYWRIGHT_IMAGE" timeout --kill-after=15s 25m \
+            bash -ec 'export PATH="/work/.ci-playwright-node:$PATH"; exec ./node_modules/.bin/playwright test --workers=4 --grep-invert "@requires-terminal"'
+
+      - name: Remove the owned browser container
+        if: always()
+        run: podman rm -f --ignore "$PLAYWRIGHT_CONTAINER"
 
       - name: Upload artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-post-deploy-${{ github.event.client_payload.env }}-${{ github.event.client_payload.commit }}
+          name: e2e-post-deploy-${{ needs.validate-deployment.outputs.environment }}-${{ needs.validate-deployment.outputs.sha }}
           path: |
             test-results/
             playwright-report/
@@ -62,13 +141,13 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const sha = context.payload.client_payload.commit;
+            const sha = process.env.DEPLOYED_SHA;
             if (!sha) {
               console.log("No commit SHA in payload — skipping status report");
               return;
             }
             const state = "${{ job.status }}" === "success" ? "success" : "failure";
-            const env = context.payload.client_payload.env || "unknown";
+            const env = process.env.TEST_PLATFORM_ENV;
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
               repo: context.repo.repo,
